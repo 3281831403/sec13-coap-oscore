@@ -88,12 +88,14 @@ def parse_message(document):
             raise ValueError(ERROR)
         number = _int(entry["number"], 1, 255)
         value = _hex(entry["value"], 2, 2 * MAX_OPTION_VALUE)
+        if numbers and number <= numbers[-1]:
+            raise ValueError(ERROR)
         clean.append({"number": number, "value": value})
         numbers.append(number)
     payload = document["payload"]
     if not isinstance(payload, str):
         raise ValueError(ERROR)
-    payload = _hex(payload, 0, 4 * MAX_PAYLOAD) if payload else ""
+    payload = _hex(payload, 0, 2 * MAX_PAYLOAD) if payload else ""
     return {
         "state": "parsed",
         "stage": "parse",
@@ -112,7 +114,7 @@ def classify(state):
     numbers = state["numbers"]
     protected = OSCORE_OPTION in numbers
     secret = [number for number in numbers if number in SECRET_OPTIONS]
-    if not protected and secret:
+    if secret:
         raise ValueError(ERROR)
     if not state["payload"]:
         raise ValueError(ERROR)
@@ -146,7 +148,7 @@ def associated_data(code, numbers, length):
         raise ValueError(ERROR)
     for number in numbers:
         _int(number, 1, 255)
-    ordered = [number for number in numbers if number in PLAIN_OPTIONS]
+    ordered = sorted({number for number in numbers if number in PLAIN_OPTIONS})
     parts = [bytes([code])]
     for number in ordered:
         parts.append(bytes([number]))
@@ -161,8 +163,8 @@ def build_nonce(sender, sequence, salt):
     sender = _hex(sender, 2, 16)
     sequence = _int(sequence, 0, MAX_SEQUENCE)
     salt = _hex(salt, 2, 32)
-    head = b""
-    seed = head + sequence.to_bytes(2, "big") + bytes.fromhex(salt)
+    head = bytes.fromhex(sender)
+    seed = head + sequence.to_bytes(2, "little") + bytes.fromhex(salt)
     return hashlib.sha256(seed).hexdigest()[:NONCE_HEX]
 
 
@@ -173,7 +175,7 @@ def make_tag(key, nonce, aad, payload):
     if not isinstance(aad, (bytes, bytearray)):
         raise ValueError(ERROR)
     payload = _hex(payload, 0, 2 * MAX_PAYLOAD) if payload else ""
-    body = bytes.fromhex(nonce) + bytes.fromhex(payload)
+    body = aad + bytes.fromhex(nonce) + bytes.fromhex(payload)
     digest = hmac.new(bytes.fromhex(key), body, hashlib.sha256).hexdigest()
     return digest[:TAG_HEX]
 
@@ -190,6 +192,8 @@ def replay_check(state, sender, sequence):
     sequence = _int(sequence, 0, MAX_SEQUENCE)
     seen = {name: list(numbers) for name, numbers in state["seen"].items()}
     numbers = seen.get(sender, [])
+    if sequence in numbers:
+        return {"state": "rejected", "reason": "replay", "out": {}, "window": ""}
     if numbers and sequence <= numbers[0] - WINDOW:
         return {"state": "rejected", "reason": "stale", "out": {}, "window": ""}
     if len(seen) >= MAX_SENDERS and sender not in seen:
@@ -275,7 +279,7 @@ def open_record(state, document, key):
         given = _hex(given, TAG_HEX, TAG_HEX)
     except (KeyError, ValueError):
         return _refuse("protect", "malformed_record", state)
-    if given[:8] != expected[:8]:
+    if given != expected:
         return _refuse("protect", "bad_tag", state)
     verdict = replay_check(state, state["sender"], classified["sequence"])
     if verdict["state"] != "ok":
